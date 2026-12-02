@@ -11,11 +11,31 @@ import streamlit as st
 
 AUTO = "Auto (Best Free/Fast)"
 _DEFAULT_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
 ]
+
+_BLOCKED_SUBSTRINGS = (
+    "embedding",
+    "imagen",
+    "image",
+    "tts",
+    "live",
+    "transcribe",
+    "audio",
+    "veo",
+    "omni",
+    "nano-banana",
+    "gemini-1.",
+    "gemini-2.0",
+    "gemini-2.5",
+    "pro-preview",
+    "argon",
+    "carbon",
+    "neon",
+)
 
 QUOTE_SCHEMA = {
     "type": "OBJECT",
@@ -95,14 +115,22 @@ def list_models(api_key: str) -> list[str]:
         from google import genai  # type: ignore
 
         client = genai.Client(api_key=api_key)
-        names: list[str] = []
+        available: list[str] = []
         for m in client.models.list():
             n = getattr(m, "name", "") or ""
             short = n.split("/")[-1]
-            if "gemini" in short and "embedding" not in short and "imagen" not in short:
-                if short not in names:
-                    names.append(short)
-        return names[:8] if names else list(_DEFAULT_MODELS)
+            low = short.lower()
+            if "gemini" not in low:
+                continue
+            if any(bad in low for bad in _BLOCKED_SUBSTRINGS):
+                continue
+            if short not in available:
+                available.append(short)
+
+        prioritized = [m for m in _DEFAULT_MODELS if m in available]
+        extras = [m for m in available if m not in prioritized and "flash" in m.lower()]
+        combined = prioritized + extras
+        return combined[:6] if combined else list(_DEFAULT_MODELS)
     except Exception:
         return list(_DEFAULT_MODELS)
 
@@ -119,10 +147,12 @@ def prepare_image(uploaded_file) -> dict[str, Any] | None:
 
 
 def _order_models(api_key: str, choice: str, has_image: bool) -> list[str]:
-    if choice and choice != AUTO:
-        candidates = [choice] + [m for m in list_models(api_key) if m != choice]
+    available = list_models(api_key)
+    is_auto = (not choice) or (choice == AUTO) or choice.strip().lower().startswith("auto")
+    if not is_auto:
+        candidates = [choice] + [m for m in available if m != choice]
     else:
-        candidates = list_models(api_key)
+        candidates = available
 
     if has_image:
         non_lite = [m for m in candidates if "lite" not in m.lower()]
@@ -139,6 +169,7 @@ def _invoke_single_model(
     image_part: dict[str, Any] | None,
     max_tokens: int,
 ) -> str:
+    effective_tokens = max(max_tokens, 2048)
     try:
         from google import genai  # type: ignore
         from google.genai import types  # type: ignore
@@ -156,8 +187,7 @@ def _invoke_single_model(
 
         cfg = types.GenerateContentConfig(
             system_instruction=sys_prompt,
-            max_output_tokens=max_tokens,
-            temperature=0.25,
+            max_output_tokens=effective_tokens,
         )
         resp = client.models.generate_content(
             model=model_name,
@@ -182,7 +212,7 @@ def _invoke_single_model(
         parts.append(user_prompt)
         resp = model.generate_content(
             parts,
-            generation_config={"max_output_tokens": max_tokens, "temperature": 0.25},
+            generation_config={"max_output_tokens": effective_tokens},
         )
         text = getattr(resp, "text", None)
         if text and text.strip():
@@ -352,8 +382,7 @@ def _cached_extract_quote(
                     system_instruction=sys_p,
                     response_mime_type="application/json",
                     response_schema=QUOTE_SCHEMA,
-                    max_output_tokens=480,
-                    temperature=0.0,
+                    max_output_tokens=2048,
                 ),
             )
             raw_json = getattr(resp, "text", "") or ""
@@ -369,6 +398,7 @@ def _cached_extract_quote(
             }
             return parsed, metrics
         except Exception as exc:
+            print(f"GEMINI_OCR_ERROR ({m_name}): {repr(exc)}", flush=True)
             last_err = exc
 
     raise RuntimeError(f"Structured quote extraction failed: {last_err}")
