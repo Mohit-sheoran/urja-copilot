@@ -229,8 +229,8 @@ def _cached_llm_call(
                 }
                 return out_text, metrics
             except Exception as exc:
-            print(f"GEMINI_ERROR ({m_name}): {repr(exc)}", flush=True)
-            last_err = exc
+                print(f"GEMINI_ERROR ({m_name}): {repr(exc)}", flush=True)
+                last_err = exc
             if attempt == 0:
                 time.sleep(0.5)
 
