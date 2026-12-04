@@ -16,6 +16,7 @@ st.set_page_config(
 from core.config import AUTO, POLICY_META, STATE_DB, tr
 from core.styles import H, inject_css
 from core.solar_engine import build_bom, build_letter, calc_pump, calc_rooftop
+from core.eval_suite import run_all_15_accuracy_checks, verify_extracted_quote
 from core.ai_layer import (
     DEFAULT_MODELS,
     extract_quote_fields,
@@ -25,7 +26,7 @@ from core.ai_layer import (
     prepare_image,
     run_llm,
 )
-from core.vendor_audit import get_local_installers, verify_epc_vendor
+from core.vendor_audit import verify_epc_vendor
 
 inject_css()
 
@@ -53,11 +54,14 @@ def _fmt_lakh(val: float, is_hi: bool) -> str:
 
 def _render_eff(m: dict):
     lat = m.get("latency", m.get("total", 0))
+    is_cached = bool(m.get("cached", False))
     in_tok = int(m.get("in_tok", 0))
     out_tok = int(m.get("out_tok", 0))
     thoughts_tok = int(m.get("thoughts_tok", 0))
     tot_tok = int(m.get("tot_tok", in_tok + out_tok + thoughts_tok))
     src = m.get("telemetry_source", "estimated")
+
+    lat_chip = f"Cache hit ({lat}s · 0 new API tokens)" if is_cached else f"Live latency {lat}s"
     tok_breakdown = (
         f"{in_tok} in + {out_tok} out + {thoughts_tok} think = {tot_tok} tok"
         if thoughts_tok > 0
@@ -69,7 +73,7 @@ def _render_eff(m: dict):
         f"""
         <div class="eff-bar">
           <span class="eff-chip">{html.escape(str(m['model']))}</span>
-          <span class="eff-chip good">Latency {lat}s</span>
+          <span class="eff-chip good">{lat_chip}</span>
           <span class="eff-chip">{tok_breakdown}</span>
           <span class="{src_cls}">{src_label}</span>
         </div>
@@ -129,260 +133,6 @@ def _build_summary_html(state: str, st_info: dict, res: dict, quote: int, is_roo
   </div>
 </body>
 </html>"""
-
-
-def _verify_extracted_quote_in_code(extracted: dict, res: dict, is_rooftop: bool, is_hi: bool) -> list[str]:
-    """Deterministic Python checks on structured fields read by Gemini Vision."""
-    flags: list[str] = []
-    ext_price = float(extracted.get("quoted_total_inr") or 0)
-    amount_basis = str(extracted.get("amount_basis") or "")
-    ext_size = float(extracted.get("system_size_value") or 0)
-    expected_size = float(res["rec_kw"] if is_rooftop else res["hp"])
-
-    if amount_basis == "net_payable_after_subsidy" and ext_price > 0:
-        flags.append(
-            tr(
-                f"**Subsidy Basis Note:** Extracted amount (`₹{int(ext_price):,}`) appears to be post-subsidy net payable; benchmark comparison uses gross pre-subsidy cost (`₹{res['bench']:,}`).",
-                f"**सब्सिडी आधार नोट:** निकाली गई राशि (`₹{int(ext_price):,}`) सब्सिडी के बाद की शुद्ध राशि प्रतीत होती है; मानक तुलना कुल लागत (`₹{res['bench']:,}`) के आधार पर है।",
-                is_hi,
-            )
-        )
-
-    if ext_price > 0:
-        diff = round(ext_price - res["bench"])
-        pct = round((diff / res["bench"]) * 100, 1) if res["bench"] else 0
-        if pct > 12:
-            flags.append(
-                tr(
-                    f"**Price Check (Overpriced +{pct}%):** Quote shows **₹{int(ext_price):,}** vs MNRE benchmark **₹{res['bench']:,}** (+₹{diff:,}).",
-                    f"**कीमत जांच (महंगा +{pct}%):** कोटेशन में **₹{int(ext_price):,}** है बनाम मानक **₹{res['bench']:,}** (+₹{diff:,})।",
-                    is_hi,
-                )
-            )
-        elif pct < -15:
-            flags.append(
-                tr(
-                    f"**Price Check (Unusually Low {pct}%):** Quote shows **₹{int(ext_price):,}** vs benchmark **₹{res['bench']:,}** — verify component specs.",
-                    f"**कीमत जांच (असामान्य रूप से कम {pct}%):** कोटेशन में **₹{int(ext_price):,}** है बनाम मानक **₹{res['bench']:,}** — उपकरण विवरण जांचें।",
-                    is_hi,
-                )
-            )
-        else:
-            flags.append(
-                tr(
-                    f"**Price Check (Fair {pct:+}%):** Quote **₹{int(ext_price):,}** aligns with benchmark **₹{res['bench']:,}**.",
-                    f"**कीमत जांच (उचित {pct:+}%):** कोटेशन **₹{int(ext_price):,}** मानक **₹{res['bench']:,}** के अनुरूप है।",
-                    is_hi,
-                )
-            )
-    else:
-        flags.append(
-            tr(
-                "**Price Check:** Total quote amount was not clearly readable in the photo.",
-                "**कीमत जांच:** फोटो में कुल कीमत स्पष्ट रूप से पढ़ने योग्य नहीं थी।",
-                is_hi,
-            )
-        )
-
-    if ext_size > 0 and abs(ext_size - expected_size) >= 0.5:
-        flags.append(
-            tr(
-                f"**Capacity Mismatch:** Quote lists **{ext_size:g} {extracted.get('system_size_unit', '')}**, while your profile sizing is **{expected_size:g} {'kW' if is_rooftop else 'HP'}**.",
-                f"**क्षमता अंतर:** कोटेशन में **{ext_size:g} {extracted.get('system_size_unit', '')}** लिखा है, जबकि आपकी प्रोफ़ाइल के अनुसार **{expected_size:g} {'kW' if is_rooftop else 'HP'}** है।",
-                is_hi,
-            )
-        )
-
-    if not extracted.get("is_dcr_mentioned"):
-        flags.append(
-            tr(
-                "**Missing DCR Clause:** Domestic Content Requirement (**DCR**) is not explicitly stated — mandatory for PM Surya Ghar / PM-KUSUM subsidy.",
-                "**DCR विवरण अनुपस्थित:** कोटेशन में **DCR** स्पष्ट रूप से नहीं लिखा है — सब्सिडी के लिए यह अनिवार्य है।",
-                is_hi,
-            )
-        )
-    if not extracted.get("is_almm_mentioned"):
-        flags.append(
-            tr(
-                "**Missing ALMM Mention:** Ensure modules are **ALMM-listed** in the final contract.",
-                "**ALMM उल्लेख अनुपस्थित:** अंतिम अनुबंध में **ALMM-सूचीबद्ध** मॉड्यूल सुनिश्चित करें।",
-                is_hi,
-            )
-        )
-    if not extracted.get("earthing_and_spd_included"):
-        flags.append(
-            tr(
-                "**Safety BoM Check:** AC/DC **earthing** and **surge protection (SPD)** were not explicitly detected in the quote.",
-                "**सुरक्षा उपकरण जांच:** कोटेशन में AC/DC **अर्थिंग** और **सर्ज सुरक्षा (SPD)** स्पष्ट रूप से नहीं दिखी।",
-                is_hi,
-            )
-        )
-    return flags
-
-
-def _run_all_15_accuracy_checks() -> list[dict[str, object]]:
-    """Run all 15 deterministic solar & quote-audit accuracy checks in-app."""
-    rows: list[dict[str, object]] = []
-
-    def add(cid: int, scenario: str, ok: bool, detail: str):
-        rows.append(
-            {
-                "#": cid,
-                "Status": "PASS" if ok else "FAIL",
-                "Scenario": scenario,
-                "Result": detail,
-            }
-        )
-
-    r1 = calc_rooftop("Haryana", 3200, 400, 2.0, 203000)
-    add(
-        1,
-        "Haryana home (4.0 kW / ₹78k CFA cap)",
-        r1["rec_kw"] == 4.0 and r1["sub"] == 78000 and r1["verdict"] == "SUSPICIOUSLY_LOW",
-        f"kW={r1['rec_kw']}, sub=₹{r1['sub']:,}, {r1['verdict']}",
-    )
-
-    r2 = calc_rooftop("Haryana", 3200, 400, 2.0, 285000)
-    add(
-        2,
-        "Overpriced quote detection (+₹53k)",
-        r2["verdict"] == "OVERPRICED" and r2["diff"] == 53000,
-        f"{r2['verdict']} (+₹{r2['diff']:,}, {r2['diff_pct']}%)",
-    )
-
-    r3 = calc_rooftop("Uttar Pradesh", 900, 150, 1.0, 0)
-    add(
-        3,
-        "1 kW rooftop slab (₹30k CFA)",
-        r3["rec_kw"] == 1.0 and r3["sub"] == 30000 and r3["verdict"] == "NO_QUOTE",
-        f"kW={r3['rec_kw']}, sub=₹{r3['sub']:,}",
-    )
-
-    r4 = calc_rooftop("Gujarat", 1800, 250, 2.0, 116000)
-    add(
-        4,
-        "2.5 kW rooftop slab (₹69k CFA)",
-        r4["rec_kw"] == 2.5 and r4["sub"] == 69000 and r4["verdict"] == "SUSPICIOUSLY_LOW",
-        f"kW={r4['rec_kw']}, sub=₹{r4['sub']:,}",
-    )
-
-    r5 = calc_rooftop("Maharashtra", 4500, 500, 3.0, 174000)
-    add(
-        5,
-        "4.5 kW rooftop cap (₹78k CFA)",
-        r5["rec_kw"] == 4.5 and r5["sub"] == 78000 and r5["verdict"] == "SUSPICIOUSLY_LOW",
-        f"kW={r5['rec_kw']}, sub=₹{r5['sub']:,}",
-    )
-
-    r6 = calc_rooftop("Delhi", 8000, 200, 5.0, 0)
-    add(
-        6,
-        "Roof-area cap (200 sq.ft -> 2.0 kW)",
-        r6["rec_kw"] == 2.0 and r6["sub"] == 60000,
-        f"kW={r6['rec_kw']}, sub=₹{r6['sub']:,}",
-    )
-
-    r7 = calc_rooftop("Haryana", 6000, 600, 1.5, 0)
-    add(
-        7,
-        "Sanctioned load enhancement note",
-        r7["rec_kw"] > 1.5 and "enhancement" in r7["load_note"].lower(),
-        f"kW={r7['rec_kw']} vs sanc 1.5 kW",
-    )
-
-    r8 = calc_rooftop("Karnataka", 3000, 400, 3.0, 115000)
-    add(
-        8,
-        "Suspiciously low quote flag",
-        r8["verdict"] == "SUSPICIOUSLY_LOW" and r8["diff_pct"] < -12,
-        f"{r8['verdict']} ({r8['diff_pct']}%)",
-    )
-
-    p9 = calc_pump("Rajasthan", 7.5, "DC", 180, "DIESEL_B", 90, 0)
-    add(
-        9,
-        "Rajasthan 7.5 HP PM-KUSUM (60%)",
-        p9["array_kwp"] == 7.5 and p9["bench"] == 350000 and p9["sub"] == 210000,
-        f"bench=₹{p9['bench']:,}, sub=₹{p9['sub']:,}",
-    )
-
-    p10 = calc_pump("Haryana", 10, "AC", 260, "DIESEL_B", 120, 0)
-    add(
-        10,
-        "10 HP subsidy capped at 7.5 HP",
-        p10["bench"] == 455000 and p10["sub"] == 262500,
-        f"bench=₹{p10['bench']:,}, sub=₹{p10['sub']:,}",
-    )
-
-    p11 = calc_pump("Haryana", 5, "GRID_EXISTING", 140, "GRID_C", 5.0, 0)
-    add(
-        11,
-        "Component-C grid pump solarization",
-        p11["array_kwp"] == 7.5 and p11["bench"] == 360000 and p11["sub"] == 270000,
-        f"kWp={p11['array_kwp']}, sub=₹{p11['sub']:,}",
-    )
-
-    p12 = calc_pump("Madhya Pradesh", 5, "DC", 150, "NEW_BORE_B", 4500, 0)
-    add(
-        12,
-        "Component-B new borewell setup",
-        p12["array_kwp"] == 5.0 and p12["bench"] == 258000 and p12["sub"] == 154800,
-        f"kWp={p12['array_kwp']}, sub=₹{p12['sub']:,}",
-    )
-
-    f13 = _verify_extracted_quote_in_code(
-        {
-            "quoted_total_inr": 265000,
-            "system_size_value": 4.0,
-            "system_size_unit": "kW",
-            "is_dcr_mentioned": False,
-            "is_almm_mentioned": False,
-            "earthing_and_spd_included": False,
-        },
-        r1,
-        True,
-        False,
-    )
-    add(13, "OCR overpriced + missing DCR/ALMM/SPD", len(f13) == 4, f"{len(f13)} compliance/price flags")
-
-    f14 = _verify_extracted_quote_in_code(
-        {
-            "quoted_total_inr": 232000,
-            "system_size_value": 2.0,
-            "system_size_unit": "kW",
-            "is_dcr_mentioned": True,
-            "is_almm_mentioned": True,
-            "earthing_and_spd_included": True,
-        },
-        r1,
-        True,
-        False,
-    )
-    add(
-        14,
-        "OCR capacity mismatch detection",
-        len(f14) == 2
-        and any("Fair" in fl for fl in f14)
-        and any("Capacity Mismatch" in fl for fl in f14),
-        "Fair price + Capacity Mismatch raised",
-    )
-
-    f15 = _verify_extracted_quote_in_code(
-        {
-            "quoted_total_inr": 232000,
-            "system_size_value": 4.0,
-            "system_size_unit": "kW",
-            "is_dcr_mentioned": True,
-            "is_almm_mentioned": True,
-            "earthing_and_spd_included": True,
-        },
-        r1,
-        True,
-        False,
-    )
-    add(15, "OCR compliant & fair quote pass", len(f15) == 1 and "Fair" in f15[0], "Fair price, 0 compliance flags")
-
-    return rows
 
 
 def _apply_pending_ocr_if_any():
@@ -465,7 +215,7 @@ def _render_ocr_audit_card(ed: dict, uid: str, res: dict, is_rooftop: bool, is_h
             "quoted_total_inr": confirmed_price,
             "system_size_value": confirmed_size,
         }
-        v_flags = _verify_extracted_quote_in_code(verified_ed, res, is_rooftop, is_hi)
+        v_flags = verify_extracted_quote(verified_ed, res, is_rooftop, is_hi)
 
         st.markdown(
             tr(
@@ -513,7 +263,7 @@ PRESET_LABELS = {
     "farmer": tr("Rajasthan farmer", "राजस्थान किसान", is_hi),
 }
 PRESET_NOTES = {
-    "home": tr("4 kW rooftop · ₹2.03L quote", "4 kW रूफटॉप · ₹2.03L कोटेशन", is_hi),
+    "home": tr("4 kW rooftop · ₹2.28L fair quote", "4 kW रूफटॉप · ₹2.28L उचित कोटेशन", is_hi),
     "overpriced": tr("₹53k above MNRE benchmark", "MNRE मानक से ₹53k अधिक", is_hi),
     "farmer": tr("7.5 HP PM-KUSUM · 180 ft bore", "7.5 HP PM-कुसुम · 180 फीट बोर", is_hi),
 }
@@ -664,7 +414,7 @@ with st.sidebar:
 
     st.divider()
     st.markdown(f"### {tr('Vendor quote & OCR', 'वेंडर कोटेशन और OCR', is_hi)}")
-    default_quote = 285000 if p_key == "overpriced" else (203000 if p_key == "home" else 0)
+    default_quote = 285000 if p_key == "overpriced" else (228000 if p_key == "home" else 0)
     quote = st.number_input(
         tr("Installer Quoted Total (₹)", "वेंडर की कुल कीमत (₹)", is_hi),
         0,
@@ -697,7 +447,7 @@ hero_sub_chip = (
 H(
     f"""
     <div class="hero-container">
-      <div class="hero-badge">{tr("Based on PM Surya Ghar and PM-KUSUM rules", "PM सूर्य घर और PM-कुसुम नियमों पर आधारित", is_hi)}</div>
+      <div class="hero-badge">{tr("Independent buyer-side auditor · Zero lead-gen · No phone numbers collected", "स्वतंत्र ग्राहक ऑडिटर · कोई लीड-जेनरेशन नहीं · कोई फोन नंबर संग्रह नहीं", is_hi)}</div>
       <h1 class="hero-title"><span class="pulse-sun">☀️</span> UrjaMitra (ऊर्जा मित्र)</h1>
       <p class="hero-subtitle">{tr(
           "Find your solar size, subsidy and payback in seconds, then check your installer's quote.",
@@ -932,7 +682,7 @@ with st.expander(tr("How this is calculated and sources", "यह कैसे �
 tab1, tab2, tab3, tab4, tab5 = st.tabs(
     [
         f"📑 {tr('AI Report & Quote Audit', 'AI रिपोर्ट और कोटेशन ऑडिट', is_hi)}",
-        f"📸 {tr('Roof Screening & Local Installers', 'छत जांच और स्थानीय वेंडर', is_hi)}",
+        f"📸 {tr('Roof Screening & Installer Vetting', 'छत जांच और वेंडर सत्यापन', is_hi)}",
         f"📈 {tr('25-Year ROI & BoM', '25-वर्षीय ROI और सामग्री सूची', is_hi)}",
         f"📄 {tr('Official Application', 'आधिकारिक आवेदन पत्र', is_hi)}",
         f"💬 {tr('Solar Copilot Q&A', 'सोलर कोपायलट प्रश्नोत्तर', is_hi)}",
@@ -1000,7 +750,7 @@ with tab1:
 
     with st.expander(tr("Automated accuracy suite (15 built-in checks)", "स्वचालित सटीकता जांच (15 अंतर्निहित केस)", is_hi), expanded=False):
         if st.button(tr("Run all 15 accuracy checks", "सभी 15 सटीकता जांच चलाएं", is_hi), key="run_15_suite_btn"):
-            st.session_state["accuracy_suite_rows"] = _run_all_15_accuracy_checks()
+            st.session_state["accuracy_suite_rows"] = run_all_15_accuracy_checks()
 
         suite_rows = st.session_state.get("accuracy_suite_rows")
         if suite_rows:
@@ -1413,75 +1163,47 @@ with tab2:
             _render_eff(roof_state["met"])
 
     st.divider()
-    st.subheader(tr("Local installer directory (sample preview)", "स्थानीय इंस्टॉलर निर्देशिका (नमूना पूर्वावलोकन)", is_hi))
-    st.warning(
+    st.subheader(tr("Buyer-side official installer vetting (zero lead-gen)", "ग्राहक-पक्ष आधिकारिक इंस्टॉलर सत्यापन (शून्य लीड-जेनरेशन)", is_hi))
+    st.info(
         tr(
-            "SAMPLE DATA, demo only. Verify real district-empanelled installers on pmsuryaghar.gov.in or pmkusum.mnre.gov.in.",
-            "नमूना डेटा (SAMPLE DATA), केवल डेमो के लिए। वास्तविक जिला-पंजीकृत इंस्टॉलर pmsuryaghar.gov.in या pmkusum.mnre.gov.in पर सत्यापित करें।",
+            f"**No sponsored listings & no phone-number capture:** UrjaMitra does not sell leads or promote paid dealers. For **{state}** (`{st_info['discom']}` / `{st_info['agri_agency']}`), always select an active empanelled vendor directly from the official government portal below.",
+            f"**कोई प्रायोजित सूची या फोन नंबर संग्रह नहीं:** UrjaMitra लीड नहीं बेचता और न ही पेड डीलरों का प्रचार करता है। **{state}** (`{st_info['discom']}` / `{st_info['agri_agency']}`) के लिए हमेशा नीचे दिए गए आधिकारिक सरकारी पोर्टल से सक्रिय पंजीकृत वेंडर चुनें।",
             is_hi,
         )
     )
 
-    pin_col, _ = st.columns([1.5, 2.5])
-    with pin_col:
-        user_pin = st.text_input(
-            tr("Enter Your PIN Code (Optional)", "अपना पिन कोड दर्ज करें (वैकल्पिक)", is_hi),
-            value="",
-            max_chars=6,
-            key="user_pincode_input",
-        )
-
-    vendors, area_label = get_local_installers(state, user_pin)
-    safe_area = html.escape(area_label)
-    for v in vendors:
-        badge_bg = "#FFF4D6" if "Sponsored" in v["tier"] else "#E9EFEB"
-        badge_fg = "#8A5A00" if "Sponsored" in v["tier"] else "#0F6B4B"
-        H(
-            f"""
-            <div class="info-strip" style="margin-bottom:10px;border-left:1px solid #D9E1DB;">
-              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-                <div>
-                  <b style="font-size:1rem;">{html.escape(v['name'])}</b> &nbsp;
-                  <span style="background:{badge_bg};color:{badge_fg};padding:3px 10px;border-radius:999px;font-size:0.75rem;font-weight:700;">{html.escape(v['tier'])}</span>
-                </div>
-              </div>
-              <div style="margin-top:6px;font-size:0.86rem;color:#5A6B62;">
-                <b>{tr("Service Area:", "सेवा क्षेत्र:", is_hi)}</b> {safe_area} &nbsp;|&nbsp; <b>{tr("Focus:", "विशेषज्ञता:", is_hi)}</b> {html.escape(v['specialty'])}
-              </div>
-            </div>
-            """
-        )
-
-    with st.expander(tr("Request verified quote / share roof survey (demo)", "कोटेशन मांगें / छत सर्वेक्षण साझा करें (डेमो)", is_hi), expanded=False):
-        vendor_names = [v["name"] for v in vendors]
-        chosen_vendor = st.selectbox(tr("Select Installer", "वेंडर चुनें", is_hi), vendor_names, key="chosen_lead_vendor")
-        cust_phone = st.text_input(
-            tr("Your Mobile Number", "आपका मोबाइल नंबर", is_hi),
-            placeholder=tr("demo, not stored", "डेमो, संग्रहीत नहीं किया जाता", is_hi),
-            key="lead_phone",
-        )
-        share_consent = st.checkbox(
+    with st.container(border=True):
+        st.markdown(
             tr(
-                "I consent to share my system size estimate and uploaded rooftop photo strictly with the selected installer for a site quote.",
-                "मैं कोटेशन के लिए अपनी सिस्टम क्षमता और छत की फोटो केवल चुने गए वेंडर के साथ साझा करने की सहमति देता/देती हूँ।",
+                "**5 Checks Before Paying Any Installer Advance:**\n"
+                f"1. **Active Portal Empanelment:** Confirm the vendor appears under your District on [pmsuryaghar.gov.in]({POLICY_META['rooftop_portal']}) (rooftop) or [pmkusum.mnre.gov.in]({POLICY_META['kusum_portal']}) (pumps) and is **not** on the Deactivated Vendors list.\n"
+                "2. **Exact Business & GSTIN Match:** Verify the quotation letterhead, GSTIN, and bank transfer beneficiary name are identical.\n"
+                "3. **Written ALMM + DCR Clause:** Ensure module brand, wattage, ALMM listing, and **DCR** compliance are printed on the signed quote.\n"
+                "4. **Hardware & Safety BoM:** Confirm hot-dip **GI structure (≥80 µm)**, AC/DC **SPD**, earthing pits, and **5-year free CMC** are included.\n"
+                "5. **Milestone-Linked Payments:** Avoid 100% upfront cash; link releases to material delivery, installation, and DISCOM net-meter commissioning.",
+                "**किसी भी इंस्टॉलर को अग्रिम भुगतान से पहले 5 अनिवार्य जांच:**\n"
+                f"1. **आधिकारिक पोर्टल पंजीकरण:** पुष्टि करें कि वेंडर आपके जिले में [pmsuryaghar.gov.in]({POLICY_META['rooftop_portal']}) (रूफटॉप) या [pmkusum.mnre.gov.in]({POLICY_META['kusum_portal']}) (पंप) पर सक्रिय है और निष्क्रिय (Deactivated) सूची में नहीं है।\n"
+                "2. **व्यवसाय व GSTIN मिलान:** जांचें कि कोटेशन, GSTIN और बैंक खाते का नाम बिल्कुल एक ही कंपनी का है।\n"
+                "3. **लिखित ALMM + DCR शर्त:** हस्ताक्षरित कोटेशन में मॉड्यूल ब्रांड, वाट क्षमता, ALMM और **DCR** अनिवार्य रूप से लिखवाएं।\n"
+                "4. **सुरक्षा और रखरखाव BoM:** हॉट-डिप **GI स्ट्रक्चर (≥80 µm)**, AC/DC **SPD**, अर्थिंग और **5 वर्ष की मुफ्त रखरखाव (CMC)** शामिल होना सुनिश्चित करें।\n"
+                "5. **चरणबद्ध भुगतान:** 100% अग्रिम भुगतान न करें; भुगतान सामग्री डिलीवरी, स्थापना और DISCOM नेट-मीटर चालू होने से जोड़ें।",
                 is_hi,
-            ),
-            value=False,
-            key="dpdp_consent_box",
+            )
         )
-        if st.button(tr("Send quote request", "कोटेशन अनुरोध भेजें", is_hi), key="send_lead_btn"):
-            if not cust_phone.strip() or len(cust_phone.strip()) < 10:
-                st.warning(tr("Please enter a valid 10-digit mobile number.", "कृपया मान्य 10-अंकीय मोबाइल नंबर दर्ज करें।", is_hi))
-            elif not share_consent:
-                st.warning(tr("Please tick the consent box before sharing your details.", "विवरण साझा करने से पहले सहमति बॉक्स पर टिक करें।", is_hi))
-            else:
-                st.info(
-                    tr(
-                        f"Demo only: request for {chosen_vendor} was not sent or stored.",
-                        f"केवल डेमो: {chosen_vendor} के लिए अनुरोध भेजा या संग्रहीत नहीं किया गया है।",
-                        is_hi,
-                    )
-                )
+
+    vet_c1, vet_c2 = st.columns(2)
+    with vet_c1:
+        st.link_button(
+            tr("Official PM Surya Ghar Vendor Directory", "आधिकारिक PM सूर्य घर वेंडर सूची", is_hi),
+            POLICY_META["rooftop_portal"],
+            use_container_width=True,
+        )
+    with vet_c2:
+        st.link_button(
+            tr("Official PM-KUSUM Portal & State Agencies", "आधिकारिक PM-कुसुम पोर्टल और राज्य एजेंसियां", is_hi),
+            POLICY_META["kusum_portal"],
+            use_container_width=True,
+        )
 
 # --- TAB 3 ---
 with tab3:
