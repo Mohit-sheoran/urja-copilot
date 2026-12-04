@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
+import re
 import time
 from typing import Any
 
 import streamlit as st
 
 AUTO = "Auto (Best Free/Fast)"
-_DEFAULT_MODELS = [
+DEFAULT_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
@@ -98,6 +100,8 @@ QUOTE_SCHEMA = {
     ],
 }
 
+_DEVANAGARI_TO_ASCII = str.maketrans("०१२३४५६७८९", "0123456789")
+
 
 def get_api_key() -> str:
     try:
@@ -108,9 +112,12 @@ def get_api_key() -> str:
     return ""
 
 
-def list_models(api_key: str) -> list[str]:
+@st.cache_data(show_spinner=False, ttl=1800, max_entries=8)
+def _cached_list_models(api_key_hash: str) -> list[str]:
+    _ = api_key_hash
+    api_key = get_api_key()
     if not api_key:
-        return list(_DEFAULT_MODELS)
+        return list(DEFAULT_MODELS)
     try:
         from google import genai  # type: ignore
 
@@ -127,23 +134,31 @@ def list_models(api_key: str) -> list[str]:
             if short not in available:
                 available.append(short)
 
-        prioritized = [m for m in _DEFAULT_MODELS if m in available]
+        prioritized = [m for m in DEFAULT_MODELS if m in available]
         extras = [m for m in available if m not in prioritized and "flash" in m.lower()]
         combined = prioritized + extras
-        return combined[:6] if combined else list(_DEFAULT_MODELS)
+        return combined[:4] if combined else list(DEFAULT_MODELS)
     except Exception:
-        return list(_DEFAULT_MODELS)
+        return list(DEFAULT_MODELS)
+
+
+def list_models(api_key: str) -> list[str]:
+    if not api_key:
+        return list(DEFAULT_MODELS)
+    key_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    return _cached_list_models(key_digest)
 
 
 def prepare_image(uploaded_file) -> dict[str, Any] | None:
-    """Convert Streamlit UploadedFile into a mime_type and data byte dict."""
+    """Convert Streamlit UploadedFile into mime_type, bytes, and sha256 digest."""
     if uploaded_file is None:
         return None
     raw = uploaded_file.getvalue()
     if not raw:
         return None
     mime = getattr(uploaded_file, "type", None) or "image/jpeg"
-    return {"mime_type": mime, "data": raw}
+    digest = hashlib.sha256(raw).hexdigest()[:24]
+    return {"mime_type": mime, "data": raw, "sha256": digest}
 
 
 def _order_models(api_key: str, choice: str, has_image: bool) -> list[str]:
@@ -157,8 +172,57 @@ def _order_models(api_key: str, choice: str, has_image: bool) -> list[str]:
     if has_image:
         non_lite = [m for m in candidates if "lite" not in m.lower()]
         lite = [m for m in candidates if "lite" in m.lower()]
-        return non_lite + lite
-    return candidates
+        candidates = non_lite + lite
+    return candidates[:3]
+
+
+def _extract_usage_metrics(
+    resp: Any,
+    model_name: str,
+    latency: float,
+    fallback_in_text: str,
+    fallback_out_text: str,
+    has_image: bool = False,
+) -> dict[str, Any]:
+    """Read actual token counts from Gemini API usage_metadata (no heuristic baseline)."""
+    usage = getattr(resp, "usage_metadata", None)
+    in_tok = getattr(usage, "prompt_token_count", None) if usage is not None else None
+    out_tok = getattr(usage, "candidates_token_count", None) if usage is not None else None
+    thoughts_tok = getattr(usage, "thoughts_token_count", None) if usage is not None else None
+    tot_tok = getattr(usage, "total_token_count", None) if usage is not None else None
+
+    if in_tok is not None and out_tok is not None:
+        in_val = int(in_tok)
+        out_val = int(out_tok)
+        thoughts_val = int(thoughts_tok or 0)
+        tot_val = int(tot_tok) if tot_tok is not None else (in_val + out_val + thoughts_val)
+        return {
+            "model": model_name,
+            "latency": latency,
+            "in_tok": in_val,
+            "out_tok": out_val,
+            "thoughts_tok": thoughts_val,
+            "tot_tok": tot_val,
+            "telemetry_source": "gemini_api",
+        }
+
+    # Transparent fallback only when an SDK response omits usage_metadata
+    est_in = max(1, len(fallback_in_text) // 4) + (258 if has_image else 0)
+    est_out = max(1, len(fallback_out_text) // 4)
+    return {
+        "model": model_name,
+        "latency": latency,
+        "in_tok": est_in,
+        "out_tok": est_out,
+        "thoughts_tok": 0,
+        "tot_tok": est_in + est_out,
+        "telemetry_source": "estimated",
+    }
+
+
+def _is_fatal_auth_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("api_key_invalid", "invalid api key", "permission_denied", "403", "401"))
 
 
 def _invoke_single_model(
@@ -168,7 +232,7 @@ def _invoke_single_model(
     user_prompt: str,
     image_part: dict[str, Any] | None,
     max_tokens: int,
-) -> str:
+) -> tuple[str, Any]:
     effective_tokens = max(max_tokens, 2048)
     try:
         from google import genai  # type: ignore
@@ -196,7 +260,7 @@ def _invoke_single_model(
         )
         text = getattr(resp, "text", None)
         if text and text.strip():
-            return text.strip()
+            return text.strip(), resp
         raise RuntimeError("Empty response from Gemini model.")
     except ImportError:
         import google.generativeai as genai_legacy  # type: ignore
@@ -216,53 +280,50 @@ def _invoke_single_model(
         )
         text = getattr(resp, "text", None)
         if text and text.strip():
-            return text.strip()
+            return text.strip(), resp
         raise RuntimeError("Empty response from Gemini legacy SDK.")
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
+@st.cache_data(show_spinner=False, ttl=1800, max_entries=24)
 def _cached_llm_call(
     api_key_hash: str,
     model_choice: str,
     sys_prompt: str,
     user_prompt: str,
-    image_bytes: bytes | None,
+    image_sha256: str,
     image_mime: str | None,
+    _image_bytes: bytes | None,
     max_tokens: int,
 ) -> tuple[str, dict[str, Any]]:
-    _ = api_key_hash
+    """Cache keyed on image SHA-256 (not raw bytes) with bounded max_entries."""
+    _ = (api_key_hash, image_sha256)
     api_key = get_api_key()
     if not api_key:
         raise RuntimeError("Missing GEMINI_API_KEY.")
 
-    img_part = {"mime_type": image_mime or "image/jpeg", "data": image_bytes} if image_bytes else None
+    img_part = {"mime_type": image_mime or "image/jpeg", "data": _image_bytes} if _image_bytes else None
     models = _order_models(api_key, model_choice, has_image=img_part is not None)
 
     last_err: Exception | None = None
     t0 = time.perf_counter()
     for m_name in models:
-        for attempt in range(2):
-            try:
-                out_text = _invoke_single_model(api_key, m_name, sys_prompt, user_prompt, img_part, max_tokens)
-                latency = round(time.perf_counter() - t0, 2)
-                in_tok = max(1, (len(sys_prompt) + len(user_prompt)) // 4)
-                out_tok = max(1, len(out_text) // 4)
-                tot_tok = in_tok + out_tok
-                saved_pct = max(0, round(((1800 - tot_tok) / 1800) * 100))
-                metrics = {
-                    "model": m_name,
-                    "latency": latency,
-                    "in_tok": in_tok,
-                    "out_tok": out_tok,
-                    "tot_tok": tot_tok,
-                    "saved_pct": saved_pct,
-                }
-                return out_text, metrics
-            except Exception as exc:
-                print(f"GEMINI_ERROR ({m_name}): {repr(exc)}", flush=True)
-                last_err = exc
-            if attempt == 0:
-                time.sleep(0.5)
+        try:
+            out_text, resp = _invoke_single_model(api_key, m_name, sys_prompt, user_prompt, img_part, max_tokens)
+            latency = round(time.perf_counter() - t0, 2)
+            metrics = _extract_usage_metrics(
+                resp=resp,
+                model_name=m_name,
+                latency=latency,
+                fallback_in_text=sys_prompt + user_prompt,
+                fallback_out_text=out_text,
+                has_image=img_part is not None,
+            )
+            return out_text, metrics
+        except Exception as exc:
+            print(f"GEMINI_ERROR ({m_name}): {repr(exc)}", flush=True)
+            last_err = exc
+            if _is_fatal_auth_error(exc):
+                break
 
     raise RuntimeError(f"All Gemini attempts failed: {last_err}")
 
@@ -284,14 +345,20 @@ def run_llm(
     key_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
     img_bytes = image_part["data"] if image_part else None
     img_mime = image_part["mime_type"] if image_part else None
+    img_sha = (
+        image_part.get("sha256") or hashlib.sha256(img_bytes).hexdigest()[:24]
+        if img_bytes
+        else ""
+    )
 
     text, metrics = _cached_llm_call(
         key_digest,
         model_choice,
         sys_prompt,
         user_prompt,
-        img_bytes,
+        img_sha,
         img_mime,
+        img_bytes,
         max_tokens,
     )
     if render_inline and text:
@@ -299,13 +366,30 @@ def run_llm(
     return text, metrics
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
+def extract_numeric_multiset(text: str) -> Counter[str]:
+    """Extract canonical numeric tokens (ASCII & Devanagari, comma-insensitive) for integrity checks."""
+    cleaned = text.translate(_DEVANAGARI_TO_ASCII)
+    cleaned = re.sub(r"(?<=\d),(?=\d)", "", cleaned)
+    tokens: list[str] = []
+    for raw in re.findall(r"\d+(?:\.\d+)?", cleaned):
+        if "." in raw:
+            raw = raw.rstrip("0").rstrip(".")
+        tokens.append(raw)
+    return Counter(tokens)
+
+
+def verify_numbers_preserved(original_text: str, candidate_text: str) -> bool:
+    """Return True only if every numeric figure in candidate_text matches original_text verbatim."""
+    return extract_numeric_multiset(original_text) == extract_numeric_multiset(candidate_text)
+
+
+@st.cache_data(show_spinner=False, ttl=1800, max_entries=24)
 def _cached_polish_letter(
     api_key_hash: str,
     model_choice: str,
     draft_letter: str,
     lang: str,
-) -> str:
+) -> tuple[str, bool]:
     _ = api_key_hash
     api_key = get_api_key()
     if not api_key:
@@ -316,7 +400,7 @@ def _cached_polish_letter(
         f"You are an official Indian solar subsidy application editor. Polish the wording in {target_lang} "
         "so it reads formally and clearly for a DISCOM or state nodal agency. "
         "CRITICAL RULE: Preserve EVERY number, rupee figure, kW/HP capacity, date, and scheme name verbatim. "
-        "Do NOT invent or alter any figures."
+        "Do NOT add, remove, round, or alter any numeric figure."
     )
     usr_p = f"Polish the wording of this application letter while keeping every figure unchanged:\n\n{draft_letter}"
     polished, _ = _cached_llm_call(
@@ -324,30 +408,33 @@ def _cached_polish_letter(
         model_choice,
         sys_p,
         usr_p,
+        "",
         None,
         None,
         900,
     )
-    return polished
-
-
-def polish_letter(api_key: str, model_choice: str, draft_letter: str, lang: str) -> tuple[str, bool]:
-    """Polish letter wording; raises on failure so st.cache_data never caches errors."""
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is missing.")
-    key_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
-    polished = _cached_polish_letter(key_digest, model_choice, draft_letter, lang)
+    if not verify_numbers_preserved(draft_letter, polished):
+        return draft_letter, False
     return polished, True
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
+def polish_letter(api_key: str, model_choice: str, draft_letter: str, lang: str) -> tuple[str, bool]:
+    """Polish letter wording and programmatically enforce exact numeric preservation."""
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is missing.")
+    key_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    return _cached_polish_letter(key_digest, model_choice, draft_letter, lang)
+
+
+@st.cache_data(show_spinner=False, ttl=1800, max_entries=16)
 def _cached_extract_quote(
     api_key_hash: str,
     model_choice: str,
-    image_bytes: bytes,
+    image_sha256: str,
     image_mime: str,
+    _image_bytes: bytes,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    _ = api_key_hash
+    _ = (api_key_hash, image_sha256)
     api_key = get_api_key()
     if not api_key:
         raise RuntimeError("Missing GEMINI_API_KEY.")
@@ -375,7 +462,7 @@ def _cached_extract_quote(
             resp = client.models.generate_content(
                 model=m_name,
                 contents=[
-                    types.Part.from_bytes(data=image_bytes, mime_type=image_mime),
+                    types.Part.from_bytes(data=_image_bytes, mime_type=image_mime),
                     usr_p,
                 ],
                 config=types.GenerateContentConfig(
@@ -388,18 +475,20 @@ def _cached_extract_quote(
             raw_json = getattr(resp, "text", "") or ""
             parsed = json.loads(raw_json)
             latency = round(time.perf_counter() - t0, 2)
-            metrics = {
-                "model": m_name,
-                "latency": latency,
-                "in_tok": 290,
-                "out_tok": max(1, len(raw_json) // 4),
-                "tot_tok": 290 + max(1, len(raw_json) // 4),
-                "saved_pct": max(0, round(((1800 - (290 + len(raw_json) // 4)) / 1800) * 100)),
-            }
+            metrics = _extract_usage_metrics(
+                resp=resp,
+                model_name=m_name,
+                latency=latency,
+                fallback_in_text=sys_p + usr_p,
+                fallback_out_text=raw_json,
+                has_image=True,
+            )
             return parsed, metrics
         except Exception as exc:
             print(f"GEMINI_OCR_ERROR ({m_name}): {repr(exc)}", flush=True)
             last_err = exc
+            if _is_fatal_auth_error(exc):
+                break
 
     raise RuntimeError(f"Structured quote extraction failed: {last_err}")
 
@@ -413,9 +502,12 @@ def extract_quote_fields(
     if not api_key or not image_part:
         raise RuntimeError("API key and quote image are required.")
     key_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    img_bytes = image_part["data"]
+    img_sha = image_part.get("sha256") or hashlib.sha256(img_bytes).hexdigest()[:24]
     return _cached_extract_quote(
         key_digest,
         model_choice,
-        image_part["data"],
+        img_sha,
         image_part["mime_type"],
+        img_bytes,
     )
