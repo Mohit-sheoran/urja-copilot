@@ -16,7 +16,7 @@ st.set_page_config(
 from core.config import AUTO, POLICY_META, STATE_DB, tr
 from core.styles import H, inject_css
 from core.solar_engine import build_bom, build_letter, calc_pump, calc_rooftop
-from core.eval_suite import run_all_15_accuracy_checks, verify_extracted_quote
+from core.eval_suite import run_all_accuracy_checks, verify_extracted_quote
 from core.ai_layer import (
     DEFAULT_MODELS,
     extract_quote_fields,
@@ -748,9 +748,9 @@ with tab1:
             )
         )
 
-    with st.expander(tr("Automated accuracy suite (15 built-in checks)", "स्वचालित सटीकता जांच (15 अंतर्निहित केस)", is_hi), expanded=False):
-        if st.button(tr("Run all 15 accuracy checks", "सभी 15 सटीकता जांच चलाएं", is_hi), key="run_15_suite_btn"):
-            st.session_state["accuracy_suite_rows"] = run_all_15_accuracy_checks()
+    with st.expander(tr("Automated accuracy & guardrail suite (18 built-in checks)", "स्वचालित सटीकता और गार्डरेल जांच (18 अंतर्निहित केस)", is_hi), expanded=False):
+        if st.button(tr("Run all 18 accuracy & guardrail checks", "सभी 18 सटीकता और गार्डरेल जांच चलाएं", is_hi), key="run_18_suite_btn"):
+            st.session_state["accuracy_suite_rows"] = run_all_accuracy_checks()
 
         suite_rows = st.session_state.get("accuracy_suite_rows")
         if suite_rows:
@@ -758,16 +758,16 @@ with tab1:
             if pass_n == len(suite_rows):
                 st.success(
                     tr(
-                        f"Accuracy suite passed: **{pass_n} / {len(suite_rows)}** checks.",
-                        f"सटीकता जांच सफल: **{pass_n} / {len(suite_rows)}** केस पास।",
+                        f"Accuracy & guardrail suite passed: **{pass_n} / {len(suite_rows)}** checks.",
+                        f"सटीकता और गार्डरेल जांच सफल: **{pass_n} / {len(suite_rows)}** केस पास।",
                         is_hi,
                     )
                 )
             else:
                 st.error(
                     tr(
-                        f"Accuracy suite failed: **{pass_n} / {len(suite_rows)}** checks passed.",
-                        f"सटीकता जांच विफल: **{pass_n} / {len(suite_rows)}** केस पास।",
+                        f"Accuracy & guardrail suite failed: **{pass_n} / {len(suite_rows)}** checks passed.",
+                        f"सटीकता और गार्डरेल जांच विफल: **{pass_n} / {len(suite_rows)}** केस पास।",
                         is_hi,
                     )
                 )
