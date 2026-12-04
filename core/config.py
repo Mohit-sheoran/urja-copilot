@@ -1,5 +1,17 @@
 """All-India scheme parameters, state DISCOM & agricultural tariff database, and bilingual helper."""
 
+POLICY_META = {
+    "dataset_version": "2026-Q4 (Indicative Snapshot)",
+    "rooftop_portal": "https://pmsuryaghar.gov.in",
+    "kusum_portal": "https://pmkusum.mnre.gov.in",
+    "haryana_saral_portal": "https://saralharyana.gov.in",
+    "note": (
+        "State electricity tariffs, MNRE benchmark rates, and state PM-KUSUM top-up shares are "
+        "indicative snapshot values; always confirm active rate cards and empanelled/deactivated "
+        "vendor lists on the official national or state nodal portal."
+    ),
+}
+
 CFG = {
     "slabs": {1: 30000, 2: 60000, 3: 78000},  # PM Surya Ghar, capped at 3 kW+
     "cost_per_kw": 58000,
@@ -12,11 +24,10 @@ CFG = {
     "grid_co2_kg_per_kwh": 0.82,
     "tariff_growth": 0.03,
     "degradation": 0.005,
-    "baseline_tokens": 1800,
 }
 
 # Comprehensive State Database:
-# res_tariff: Residential ₹/kWh | agri_tariff: Subsidized farm ₹/kWh | fit_rate: Surplus export ₹/kWh
+# tariff: Residential ₹/kWh | agri_tariff: Subsidized farm ₹/kWh | fit_rate: Surplus export ₹/kWh
 STATE_DB = {
     "Haryana": {
         "discom": "DHBVN / UHBVN",
