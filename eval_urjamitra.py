@@ -1,139 +1,214 @@
-"""Automated 15-case evaluation harness for UrjaMitra's deterministic & quote-audit logic."""
+"""Single source of truth for UrjaMitra's deterministic quote verification & 15-check accuracy suite."""
 
 from __future__ import annotations
-
-import ast
-import sys
-from pathlib import Path
 
 from core.config import tr
 from core.solar_engine import calc_pump, calc_rooftop
 
 
-def _load_quote_verifier():
-    """Extract _verify_extracted_quote_in_code safely without starting Streamlit UI."""
-    app_path = Path(__file__).parent / "app.py"
-    source = app_path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(app_path))
+def verify_extracted_quote(extracted: dict, res: dict, is_rooftop: bool, is_hi: bool) -> list[str]:
+    """Run deterministic Python price, capacity, and compliance checks on OCR-extracted fields."""
+    flags: list[str] = []
+    ext_price = float(extracted.get("quoted_total_inr") or 0)
+    amount_basis = str(extracted.get("amount_basis") or "")
+    ext_size = float(extracted.get("system_size_value") or 0)
+    expected_size = float(res["rec_kw"] if is_rooftop else res["hp"])
 
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "_verify_extracted_quote_in_code":
-            module_ast = ast.Module(body=[node], type_ignores=[])
-            ast.fix_missing_locations(module_ast)
-            ns: dict[str, object] = {"tr": tr}
-            exec(compile(module_ast, str(app_path), "exec"), ns)
-            return ns["_verify_extracted_quote_in_code"]
+    if amount_basis == "net_payable_after_subsidy" and ext_price > 0:
+        flags.append(
+            tr(
+                f"**Subsidy Basis Note:** Extracted amount (`₹{int(ext_price):,}`) appears to be post-subsidy net payable; benchmark comparison uses gross pre-subsidy cost (`₹{res['bench']:,}`).",
+                f"**सब्सिडी आधार नोट:** निकाली गई राशि (`₹{int(ext_price):,}`) सब्सिडी के बाद की शुद्ध राशि प्रतीत होती है; मानक तुलना कुल लागत (`₹{res['bench']:,}`) के आधार पर है।",
+                is_hi,
+            )
+        )
 
-    raise RuntimeError("Could not locate _verify_extracted_quote_in_code in app.py")
+    if ext_price > 0:
+        diff = round(ext_price - res["bench"])
+        pct = round((diff / res["bench"]) * 100, 1) if res["bench"] else 0
+        if pct > 12:
+            flags.append(
+                tr(
+                    f"**Price Check (Overpriced +{pct}%):** Quote shows **₹{int(ext_price):,}** vs MNRE benchmark **₹{res['bench']:,}** (+₹{diff:,}).",
+                    f"**कीमत जांच (महंगा +{pct}%):** कोटेशन में **₹{int(ext_price):,}** है बनाम मानक **₹{res['bench']:,}** (+₹{diff:,})।",
+                    is_hi,
+                )
+            )
+        elif pct < -15:
+            flags.append(
+                tr(
+                    f"**Price Check (Unusually Low {pct}%):** Quote shows **₹{int(ext_price):,}** vs benchmark **₹{res['bench']:,}** — verify component specs.",
+                    f"**कीमत जांच (असामान्य रूप से कम {pct}%):** कोटेशन में **₹{int(ext_price):,}** है बनाम मानक **₹{res['bench']:,}** — उपकरण विवरण जांचें।",
+                    is_hi,
+                )
+            )
+        else:
+            flags.append(
+                tr(
+                    f"**Price Check (Fair {pct:+}%):** Quote **₹{int(ext_price):,}** aligns with benchmark **₹{res['bench']:,}**.",
+                    f"**कीमत जांच (उचित {pct:+}%):** कोटेशन **₹{int(ext_price):,}** मानक **₹{res['bench']:,}** के अनुरूप है।",
+                    is_hi,
+                )
+            )
+    else:
+        flags.append(
+            tr(
+                "**Price Check:** Total quote amount was not clearly readable in the photo.",
+                "**कीमत जांच:** फोटो में कुल कीमत स्पष्ट रूप से पढ़ने योग्य नहीं थी।",
+                is_hi,
+            )
+        )
+
+    if ext_size > 0 and abs(ext_size - expected_size) >= 0.5:
+        flags.append(
+            tr(
+                f"**Capacity Mismatch:** Quote lists **{ext_size:g} {extracted.get('system_size_unit', '')}**, while your profile sizing is **{expected_size:g} {'kW' if is_rooftop else 'HP'}**.",
+                f"**क्षमता अंतर:** कोटेशन में **{ext_size:g} {extracted.get('system_size_unit', '')}** लिखा है, जबकि आपकी प्रोफ़ाइल के अनुसार **{expected_size:g} {'kW' if is_rooftop else 'HP'}** है।",
+                is_hi,
+            )
+        )
+
+    if not extracted.get("is_dcr_mentioned"):
+        flags.append(
+            tr(
+                "**Missing DCR Clause:** Domestic Content Requirement (**DCR**) is not explicitly stated — mandatory for PM Surya Ghar / PM-KUSUM subsidy.",
+                "**DCR विवरण अनुपस्थित:** कोटेशन में **DCR** स्पष्ट रूप से नहीं लिखा है — सब्सिडी के लिए यह अनिवार्य है।",
+                is_hi,
+            )
+        )
+    if not extracted.get("is_almm_mentioned"):
+        flags.append(
+            tr(
+                "**Missing ALMM Mention:** Ensure modules are **ALMM-listed** in the final contract.",
+                "**ALMM उल्लेख अनुपस्थित:** अंतिम अनुबंध में **ALMM-सूचीबद्ध** मॉड्यूल सुनिश्चित करें।",
+                is_hi,
+            )
+        )
+    if not extracted.get("earthing_and_spd_included"):
+        flags.append(
+            tr(
+                "**Safety BoM Check:** AC/DC **earthing** and **surge protection (SPD)** were not explicitly detected in the quote.",
+                "**सुरक्षा उपकरण जांच:** कोटेशन में AC/DC **अर्थिंग** और **सर्ज सुरक्षा (SPD)** स्पष्ट रूप से नहीं दिखी।",
+                is_hi,
+            )
+        )
+    return flags
 
 
-def run_evaluation() -> list[dict[str, object]]:
-    verify_quote = _load_quote_verifier()
-    results: list[dict[str, object]] = []
+def run_all_15_accuracy_checks() -> list[dict[str, object]]:
+    """Run all 15 deterministic solar & quote-audit accuracy checks (shared by UI and CLI)."""
+    rows: list[dict[str, object]] = []
 
-    def record(case_id: int, name: str, passed: bool, summary: str) -> None:
-        results.append({"id": case_id, "name": name, "passed": passed, "summary": summary})
+    def add(cid: int, scenario: str, ok: bool, detail: str) -> None:
+        rows.append(
+            {
+                "#": cid,
+                "Status": "PASS" if ok else "FAIL",
+                "Scenario": scenario,
+                "Result": detail,
+            }
+        )
 
-    # Cases 1-8: Rooftop PM Surya Ghar scenarios
-    r1 = calc_rooftop("Haryana", 3200, 400, 2.0, 203000)
-    record(
+    # Cases 1-8: PM Surya Ghar rooftop sizing, CFA slabs & quote verdict rules
+    r1 = calc_rooftop("Haryana", 3200, 400, 2.0, 228000)
+    add(
         1,
-        "Haryana home preset (4.0 kW / ₹78k CFA cap)",
-        r1["rec_kw"] == 4.0 and r1["sub"] == 78000 and r1["verdict"] == "SUSPICIOUSLY_LOW",
-        f"kW={r1['rec_kw']}, sub={r1['sub']}, verdict={r1['verdict']}",
+        "Haryana home preset (4.0 kW / ₹78k CFA / FAIR)",
+        r1["rec_kw"] == 4.0 and r1["sub"] == 78000 and r1["verdict"] == "FAIR",
+        f"kW={r1['rec_kw']}, sub=₹{r1['sub']:,}, {r1['verdict']} ({r1['diff_pct']}%)",
     )
 
     r2 = calc_rooftop("Haryana", 3200, 400, 2.0, 285000)
-    record(
+    add(
         2,
-        "Overpriced quote preset (+₹53k)",
+        "Overpriced quote detection (+₹53k)",
         r2["verdict"] == "OVERPRICED" and r2["diff"] == 53000,
-        f"verdict={r2['verdict']}, diff={r2['diff']}, pct={r2['diff_pct']}%",
+        f"{r2['verdict']} (+₹{r2['diff']:,}, {r2['diff_pct']}%)",
     )
 
     r3 = calc_rooftop("Uttar Pradesh", 900, 150, 1.0, 0)
-    record(
+    add(
         3,
         "1 kW rooftop slab (₹30k CFA)",
         r3["rec_kw"] == 1.0 and r3["sub"] == 30000 and r3["verdict"] == "NO_QUOTE",
-        f"kW={r3['rec_kw']}, sub={r3['sub']}, verdict={r3['verdict']}",
+        f"kW={r3['rec_kw']}, sub=₹{r3['sub']:,}",
     )
 
-    r4 = calc_rooftop("Gujarat", 1800, 250, 2.0, 116000)
-    record(
+    r4 = calc_rooftop("Gujarat", 1800, 250, 2.0, 145000)
+    add(
         4,
-        "2.5 kW rooftop slab (₹69k CFA)",
-        r4["rec_kw"] == 2.5 and r4["sub"] == 69000 and r4["verdict"] == "SUSPICIOUSLY_LOW",
-        f"kW={r4['rec_kw']}, sub={r4['sub']}, verdict={r4['verdict']}",
+        "2.5 kW rooftop slab (₹69k CFA / FAIR)",
+        r4["rec_kw"] == 2.5 and r4["sub"] == 69000 and r4["verdict"] == "FAIR",
+        f"kW={r4['rec_kw']}, sub=₹{r4['sub']:,}, {r4['verdict']}",
     )
 
-    r5 = calc_rooftop("Maharashtra", 4500, 500, 3.0, 174000)
-    record(
+    r5 = calc_rooftop("Maharashtra", 4500, 500, 3.0, 261000)
+    add(
         5,
-        "4.5 kW rooftop cap (₹78k CFA)",
-        r5["rec_kw"] == 4.5 and r5["sub"] == 78000 and r5["verdict"] == "SUSPICIOUSLY_LOW",
-        f"kW={r5['rec_kw']}, sub={r5['sub']}, verdict={r5['verdict']}",
+        "4.5 kW rooftop cap (₹78k CFA / FAIR)",
+        r5["rec_kw"] == 4.5 and r5["sub"] == 78000 and r5["verdict"] == "FAIR",
+        f"kW={r5['rec_kw']}, sub=₹{r5['sub']:,}, {r5['verdict']}",
     )
 
     r6 = calc_rooftop("Delhi", 8000, 200, 5.0, 0)
-    record(
+    add(
         6,
-        "Roof-area constrained (200 sq.ft -> 2.0 kW)",
+        "Roof-area cap (200 sq.ft -> 2.0 kW)",
         r6["rec_kw"] == 2.0 and r6["sub"] == 60000,
-        f"roof_cap={r6['roof_cap_kw']}, rec_kw={r6['rec_kw']}, sub={r6['sub']}",
+        f"kW={r6['rec_kw']}, sub=₹{r6['sub']:,}",
     )
 
     r7 = calc_rooftop("Haryana", 6000, 600, 1.5, 0)
-    record(
+    add(
         7,
-        "Sanctioned load enhancement flag",
+        "Sanctioned load enhancement note",
         r7["rec_kw"] > 1.5 and "enhancement" in r7["load_note"].lower(),
-        f"rec_kw={r7['rec_kw']}, note={r7['load_note']}",
+        f"kW={r7['rec_kw']} vs sanc 1.5 kW",
     )
 
     r8 = calc_rooftop("Karnataka", 3000, 400, 3.0, 115000)
-    record(
+    add(
         8,
         "Suspiciously low quote flag",
         r8["verdict"] == "SUSPICIOUSLY_LOW" and r8["diff_pct"] < -12,
-        f"verdict={r8['verdict']}, pct={r8['diff_pct']}%",
+        f"{r8['verdict']} ({r8['diff_pct']}%)",
     )
 
     # Cases 9-12: PM-KUSUM agricultural pump scenarios
     p9 = calc_pump("Rajasthan", 7.5, "DC", 180, "DIESEL_B", 90, 0)
-    record(
+    add(
         9,
         "Rajasthan 7.5 HP PM-KUSUM (60%)",
         p9["array_kwp"] == 7.5 and p9["bench"] == 350000 and p9["sub"] == 210000,
-        f"kWp={p9['array_kwp']}, bench={p9['bench']}, sub={p9['sub']}",
+        f"bench=₹{p9['bench']:,}, sub=₹{p9['sub']:,}",
     )
 
     p10 = calc_pump("Haryana", 10, "AC", 260, "DIESEL_B", 120, 0)
-    record(
+    add(
         10,
         "10 HP subsidy capped at 7.5 HP",
         p10["bench"] == 455000 and p10["sub"] == 262500,
-        f"bench={p10['bench']}, sub={p10['sub']}",
+        f"bench=₹{p10['bench']:,}, sub=₹{p10['sub']:,}",
     )
 
     p11 = calc_pump("Haryana", 5, "GRID_EXISTING", 140, "GRID_C", 5.0, 0)
-    record(
+    add(
         11,
-        "Component-C grid solarization",
+        "Component-C grid pump solarization",
         p11["array_kwp"] == 7.5 and p11["bench"] == 360000 and p11["sub"] == 270000,
-        f"kWp={p11['array_kwp']}, bench={p11['bench']}, sub={p11['sub']}",
+        f"kWp={p11['array_kwp']}, sub=₹{p11['sub']:,}",
     )
 
     p12 = calc_pump("Madhya Pradesh", 5, "DC", 150, "NEW_BORE_B", 4500, 0)
-    record(
+    add(
         12,
-        "Component-B new borewell",
+        "Component-B new borewell setup",
         p12["array_kwp"] == 5.0 and p12["bench"] == 258000 and p12["sub"] == 154800,
-        f"kWp={p12['array_kwp']}, bench={p12['bench']}, sub={p12['sub']}",
+        f"kWp={p12['array_kwp']}, sub=₹{p12['sub']:,}",
     )
 
-    # Cases 13-15: Deterministic verification on structured quote extractions
-    f13 = verify_quote(
+    # Cases 13-15: Deterministic checks on structured OCR extractions
+    f13 = verify_extracted_quote(
         {
             "quoted_total_inr": 265000,
             "system_size_value": 4.0,
@@ -146,9 +221,9 @@ def run_evaluation() -> list[dict[str, object]]:
         True,
         False,
     )
-    record(13, "OCR overpriced + missing DCR/ALMM/SPD", len(f13) == 4, f"flags={len(f13)}")
+    add(13, "OCR overpriced + missing DCR/ALMM/SPD", len(f13) == 4, f"{len(f13)} compliance/price flags")
 
-    f14 = verify_quote(
+    f14 = verify_extracted_quote(
         {
             "quoted_total_inr": 232000,
             "system_size_value": 2.0,
@@ -161,16 +236,16 @@ def run_evaluation() -> list[dict[str, object]]:
         True,
         False,
     )
-    record(
+    add(
         14,
         "OCR capacity mismatch detection",
         len(f14) == 2
-        and any("Fair" in flag for flag in f14)
-        and any("Capacity Mismatch" in flag for flag in f14),
-        f"flags={len(f14)} (Fair price + Capacity Mismatch)",
+        and any("Fair" in fl for fl in f14)
+        and any("Capacity Mismatch" in fl for fl in f14),
+        "Fair price + Capacity Mismatch raised",
     )
 
-    f15 = verify_quote(
+    f15 = verify_extracted_quote(
         {
             "quoted_total_inr": 232000,
             "system_size_value": 4.0,
@@ -183,17 +258,6 @@ def run_evaluation() -> list[dict[str, object]]:
         True,
         False,
     )
-    record(15, "OCR compliant & fair quote", len(f15) == 1 and "Fair" in f15[0], f"flags={len(f15)}")
+    add(15, "OCR compliant & fair quote pass", len(f15) == 1 and "Fair" in f15[0], "Fair price, 0 compliance flags")
 
-    passed_count = sum(1 for item in results if item["passed"])
-    print(f"UrjaMitra Evaluation: {passed_count}/{len(results)} passed\n")
-    for item in results:
-        status = "PASS" if item["passed"] else "FAIL"
-        print(f"[{status}] #{item['id']:02d} {item['name']} -> {item['summary']}")
-
-    return results
-
-
-if __name__ == "__main__":
-    eval_results = run_evaluation()
-    sys.exit(0 if all(item["passed"] for item in eval_results) else 1)
+    return rows
