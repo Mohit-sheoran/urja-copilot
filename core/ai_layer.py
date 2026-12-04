@@ -112,16 +112,25 @@ def get_api_key() -> str:
     return ""
 
 
-@st.cache_data(show_spinner=False, ttl=1800, max_entries=8)
-def _cached_list_models(api_key_hash: str) -> list[str]:
+@st.cache_resource(show_spinner=False)
+def _get_genai_client(api_key_hash: str, _api_key: str):
+    """Pool a single google-genai Client per API key hash instead of recreating per request."""
     _ = api_key_hash
-    api_key = get_api_key()
-    if not api_key:
+    key = _api_key or get_api_key()
+    if not key:
+        raise RuntimeError("Missing GEMINI_API_KEY.")
+    from google import genai  # type: ignore
+
+    return genai.Client(api_key=key)
+
+
+@st.cache_data(show_spinner=False, ttl=1800, max_entries=8)
+def _cached_list_models(api_key_hash: str, _api_key: str) -> list[str]:
+    key = _api_key or get_api_key()
+    if not key:
         return list(DEFAULT_MODELS)
     try:
-        from google import genai  # type: ignore
-
-        client = genai.Client(api_key=api_key)
+        client = _get_genai_client(api_key_hash, key)
         available: list[str] = []
         for m in client.models.list():
             n = getattr(m, "name", "") or ""
@@ -146,7 +155,7 @@ def list_models(api_key: str) -> list[str]:
     if not api_key:
         return list(DEFAULT_MODELS)
     key_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
-    return _cached_list_models(key_digest)
+    return _cached_list_models(key_digest, api_key)
 
 
 def prepare_image(uploaded_file) -> dict[str, Any] | None:
@@ -199,24 +208,27 @@ def _extract_usage_metrics(
         return {
             "model": model_name,
             "latency": latency,
+            "api_latency": latency,
             "in_tok": in_val,
             "out_tok": out_val,
             "thoughts_tok": thoughts_val,
             "tot_tok": tot_val,
             "telemetry_source": "gemini_api",
+            "cached": False,
         }
 
-    # Transparent fallback only when an SDK response omits usage_metadata
     est_in = max(1, len(fallback_in_text) // 4) + (258 if has_image else 0)
     est_out = max(1, len(fallback_out_text) // 4)
     return {
         "model": model_name,
         "latency": latency,
+        "api_latency": latency,
         "in_tok": est_in,
         "out_tok": est_out,
         "thoughts_tok": 0,
         "tot_tok": est_in + est_out,
         "telemetry_source": "estimated",
+        "cached": False,
     }
 
 
@@ -227,6 +239,7 @@ def _is_fatal_auth_error(exc: Exception) -> bool:
 
 def _invoke_single_model(
     api_key: str,
+    api_key_hash: str,
     model_name: str,
     sys_prompt: str,
     user_prompt: str,
@@ -235,10 +248,9 @@ def _invoke_single_model(
 ) -> tuple[str, Any]:
     effective_tokens = max(max_tokens, 2048)
     try:
-        from google import genai  # type: ignore
         from google.genai import types  # type: ignore
 
-        client = genai.Client(api_key=api_key)
+        client = _get_genai_client(api_key_hash, api_key)
         contents: list[Any] = []
         if image_part:
             contents.append(
@@ -294,9 +306,13 @@ def _cached_llm_call(
     image_mime: str | None,
     _image_bytes: bytes | None,
     max_tokens: int,
+    _call_state: dict[str, bool] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Cache keyed on image SHA-256 (not raw bytes) with bounded max_entries."""
-    _ = (api_key_hash, image_sha256)
+    _ = image_sha256
+    if _call_state is not None:
+        _call_state["live"] = True
+
     api_key = get_api_key()
     if not api_key:
         raise RuntimeError("Missing GEMINI_API_KEY.")
@@ -308,7 +324,9 @@ def _cached_llm_call(
     t0 = time.perf_counter()
     for m_name in models:
         try:
-            out_text, resp = _invoke_single_model(api_key, m_name, sys_prompt, user_prompt, img_part, max_tokens)
+            out_text, resp = _invoke_single_model(
+                api_key, api_key_hash, m_name, sys_prompt, user_prompt, img_part, max_tokens
+            )
             latency = round(time.perf_counter() - t0, 2)
             metrics = _extract_usage_metrics(
                 resp=resp,
@@ -351,7 +369,9 @@ def run_llm(
         else ""
     )
 
-    text, metrics = _cached_llm_call(
+    call_state = {"live": False}
+    t0 = time.perf_counter()
+    text, raw_metrics = _cached_llm_call(
         key_digest,
         model_choice,
         sys_prompt,
@@ -360,7 +380,18 @@ def run_llm(
         img_mime,
         img_bytes,
         max_tokens,
+        _call_state=call_state,
     )
+    wall = time.perf_counter() - t0
+
+    metrics = dict(raw_metrics)
+    if call_state["live"]:
+        metrics["cached"] = False
+        metrics["latency"] = round(wall, 2)
+    else:
+        metrics["cached"] = True
+        metrics["latency"] = round(wall, 3)
+
     if render_inline and text:
         st.markdown(text)
     return text, metrics
@@ -390,7 +421,6 @@ def _cached_polish_letter(
     draft_letter: str,
     lang: str,
 ) -> tuple[str, bool]:
-    _ = api_key_hash
     api_key = get_api_key()
     if not api_key:
         raise RuntimeError("Missing GEMINI_API_KEY.")
@@ -404,7 +434,7 @@ def _cached_polish_letter(
     )
     usr_p = f"Polish the wording of this application letter while keeping every figure unchanged:\n\n{draft_letter}"
     polished, _ = _cached_llm_call(
-        hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16],
+        api_key_hash,
         model_choice,
         sys_p,
         usr_p,
@@ -433,8 +463,12 @@ def _cached_extract_quote(
     image_sha256: str,
     image_mime: str,
     _image_bytes: bytes,
+    _call_state: dict[str, bool] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    _ = (api_key_hash, image_sha256)
+    _ = image_sha256
+    if _call_state is not None:
+        _call_state["live"] = True
+
     api_key = get_api_key()
     if not api_key:
         raise RuntimeError("Missing GEMINI_API_KEY.")
@@ -455,10 +489,9 @@ def _cached_extract_quote(
     t0 = time.perf_counter()
     for m_name in models:
         try:
-            from google import genai  # type: ignore
             from google.genai import types  # type: ignore
 
-            client = genai.Client(api_key=api_key)
+            client = _get_genai_client(api_key_hash, api_key)
             resp = client.models.generate_content(
                 model=m_name,
                 contents=[
@@ -504,10 +537,25 @@ def extract_quote_fields(
     key_digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
     img_bytes = image_part["data"]
     img_sha = image_part.get("sha256") or hashlib.sha256(img_bytes).hexdigest()[:24]
-    return _cached_extract_quote(
+
+    call_state = {"live": False}
+    t0 = time.perf_counter()
+    parsed, raw_metrics = _cached_extract_quote(
         key_digest,
         model_choice,
         img_sha,
         image_part["mime_type"],
         img_bytes,
+        _call_state=call_state,
     )
+    wall = time.perf_counter() - t0
+
+    metrics = dict(raw_metrics)
+    if call_state["live"]:
+        metrics["cached"] = False
+        metrics["latency"] = round(wall, 2)
+    else:
+        metrics["cached"] = True
+        metrics["latency"] = round(wall, 3)
+
+    return parsed, metrics
