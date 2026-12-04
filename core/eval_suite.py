@@ -1,7 +1,10 @@
-"""Single source of truth for UrjaMitra's deterministic quote verification & 15-check accuracy suite."""
+"""Single source of truth for UrjaMitra's deterministic quote verification & 18-check accuracy/guardrail suite."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+from core.ai_layer import _extract_usage_metrics, verify_numbers_preserved
 from core.config import tr
 from core.solar_engine import calc_pump, calc_rooftop
 
@@ -95,8 +98,8 @@ def verify_extracted_quote(extracted: dict, res: dict, is_rooftop: bool, is_hi: 
     return flags
 
 
-def run_all_15_accuracy_checks() -> list[dict[str, object]]:
-    """Run all 15 deterministic solar & quote-audit accuracy checks (shared by UI and CLI)."""
+def run_all_accuracy_checks() -> list[dict[str, object]]:
+    """Run all 18 deterministic math, quote-audit, and AI guardrail checks (shared by UI and CLI)."""
     rows: list[dict[str, object]] = []
 
     def add(cid: int, scenario: str, ok: bool, detail: str) -> None:
@@ -178,7 +181,7 @@ def run_all_15_accuracy_checks() -> list[dict[str, object]]:
     p9 = calc_pump("Rajasthan", 7.5, "DC", 180, "DIESEL_B", 90, 0)
     add(
         9,
-        "Rajasthan 7.5 HP PM-KUSUM (60%)",
+        "Rajasthan 7.5 HP PM-KUSUM Comp-B (60%)",
         p9["array_kwp"] == 7.5 and p9["bench"] == 350000 and p9["sub"] == 210000,
         f"bench=₹{p9['bench']:,}, sub=₹{p9['sub']:,}",
     )
@@ -186,16 +189,16 @@ def run_all_15_accuracy_checks() -> list[dict[str, object]]:
     p10 = calc_pump("Haryana", 10, "AC", 260, "DIESEL_B", 120, 0)
     add(
         10,
-        "10 HP subsidy capped at 7.5 HP",
+        "Haryana 10 HP Comp-B capped at 7.5 HP",
         p10["bench"] == 455000 and p10["sub"] == 262500,
         f"bench=₹{p10['bench']:,}, sub=₹{p10['sub']:,}",
     )
 
-    p11 = calc_pump("Haryana", 5, "GRID_EXISTING", 140, "GRID_C", 5.0, 0)
+    p11 = calc_pump("Rajasthan", 5, "GRID_EXISTING", 140, "GRID_C", 5.0, 0)
     add(
         11,
-        "Component-C grid pump solarization",
-        p11["array_kwp"] == 7.5 and p11["bench"] == 360000 and p11["sub"] == 270000,
+        "Rajasthan 5 HP Comp-C grid solarization (60%)",
+        p11["array_kwp"] == 7.5 and p11["bench"] == 360000 and p11["sub"] == 216000,
         f"kWp={p11['array_kwp']}, sub=₹{p11['sub']:,}",
     )
 
@@ -260,4 +263,46 @@ def run_all_15_accuracy_checks() -> list[dict[str, object]]:
     )
     add(15, "OCR compliant & fair quote pass", len(f15) == 1 and "Fair" in f15[0], "Fair price, 0 compliance flags")
 
+    # Cases 16-18: AI guardrail & telemetry unit tests
+    orig_letter = "Benchmark ₹2,28,000, Subsidy ₹78,000, Capacity 4.0 kW."
+    polished_hi = "मानक लागत ₹२,२८,०००, सब्सिडी ₹78000, क्षमता 4 kW।"
+    add(
+        16,
+        "Digit-lock accepts lakh commas & Devanagari",
+        verify_numbers_preserved(orig_letter, polished_hi),
+        "₹2,28,000 == ₹२,२८,०००; 4.0 == 4",
+    )
+
+    mutated_letter = "Benchmark ₹2,28,000, Subsidy ₹75,000, Capacity 4.0 kW."
+    add(
+        17,
+        "Digit-lock rejects mutated subsidy figure",
+        not verify_numbers_preserved(orig_letter, mutated_letter),
+        "Blocked ₹78,000 -> ₹75,000 edit",
+    )
+
+    mock_resp = SimpleNamespace(
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=310,
+            candidates_token_count=145,
+            thoughts_token_count=25,
+            total_token_count=480,
+        )
+    )
+    m18 = _extract_usage_metrics(mock_resp, "gemini-3.6-flash", 1.24, "in", "out")
+    add(
+        18,
+        "Real Gemini usage_metadata telemetry parser",
+        m18["telemetry_source"] == "gemini_api"
+        and m18["in_tok"] == 310
+        and m18["out_tok"] == 145
+        and m18["thoughts_tok"] == 25
+        and m18["tot_tok"] == 480,
+        f"src={m18['telemetry_source']}, tot={m18['tot_tok']} tok",
+    )
+
     return rows
+
+
+# Backwards-compatible alias
+run_all_15_accuracy_checks = run_all_accuracy_checks
