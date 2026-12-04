@@ -7,6 +7,9 @@
 [![Powered by Gemini](https://img.shields.io/badge/AI-Google%20Gemini-4285F4?logo=googlegemini&logoColor=white)](https://ai.google.dev/)
 [![License](https://img.shields.io/badge/License-All%20Rights%20Reserved-red.svg)](LICENSE)
 
+- 🎬 **Demo Video:** [Watch Demo on Google Drive](https://drive.google.com/file/d/11AaKscxr6q5X69uoQsc2874FpRuU7kM4/view?usp=drivesdk)
+
+
 🏆 Built as a solo submission for **Homingo Hackathon · Edition 01** (LLM Apps Track · Track C1: *The $15-an-hour expert*).
 
 - 🚀 **Live App:** https://urja-copilot-j2wrajqvouhrjncwgzcubn.streamlit.app
